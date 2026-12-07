@@ -5341,6 +5341,21 @@ def interpolate(  # noqa: F811
     if input.dim() == 3 and mode == "linear":
         if align_corners is None:
             raise AssertionError("align_corners is unexpectedly None")
+        # Two levels are necessary to prevent TorchScript from touching
+        # are_deterministic_algorithms_enabled.
+        # Use the native path only for non-HIP CUDA; preserve fallbacks elsewhere.
+        if not torch.jit.is_scripting():
+            if (
+                input.device.type not in ("cpu", "mps")
+                and not (input.is_cuda and torch.version.hip is None)
+                and torch.are_deterministic_algorithms_enabled()
+            ):
+                # Use slow decomp whose backward will be in terms of index_put
+                # importlib is required because the import cannot be top level
+                # (cycle) and cannot be nested (TS doesn't support)
+                return importlib.import_module(
+                    "torch._decomp.decompositions"
+                )._upsample_linear_vec(input, output_size, align_corners, scale_factors)
         return torch._C._nn.upsample_linear1d(
             input,
             # pyrefly: ignore [bad-argument-type]
@@ -5418,10 +5433,12 @@ def interpolate(  # noqa: F811
         # deterministic-algorithms query or the dynamic import below.
         if not torch.jit.is_scripting():
             # Select the decomposition during forward so autograd records its
-            # deterministic backward. The native CPU backward is deterministic.
+            # deterministic backward. Native CUDA has a deterministic kernel.
             if (
                 input.device.type not in ("cpu", "mps")
-            ) and torch.are_deterministic_algorithms_enabled():
+                and not (input.is_cuda and torch.version.hip is None)
+                and torch.are_deterministic_algorithms_enabled()
+            ):
                 # The decomposition accumulates through deterministic index_put.
                 # Import it lazily: a top-level import creates a cycle, while a
                 # nested import statement is unsupported by TorchScript.

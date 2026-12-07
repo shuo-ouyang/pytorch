@@ -1,4 +1,5 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+#include <cstdint>
 #include <ATen/core/Tensor.h>
 #include <ATen/AccumulateType.h>
 #include <ATen/ceil_div.h>
@@ -7,18 +8,429 @@
 #include <ATen/Utils.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/native/cuda/UpSample.cuh>
+#include <ATen/native/cuda/MemoryAccess.cuh>
+#include <ATen/native/CanUse32BitIndexMath.h>
 #include <c10/util/irange.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
+#include <ATen/ops/empty.h>
 #include <ATen/ops/upsample_bicubic2d_native.h>
 #include <ATen/ops/upsample_bicubic2d_backward_native.h>
 #endif
 
 namespace at::native {
 namespace {
+
+#ifndef USE_ROCM
+// Scale along one axis together with its reciprocal. Inverting the source
+// position needs the reciprocal, and passing it in avoids a float division per
+// input pixel, which otherwise dominates when the per-pixel work is small.
+template <typename accscalar_t>
+struct CubicScale {
+  accscalar_t scale;
+  accscalar_t inv_scale;
+};
+
+// Helper function to compute the output pixel range that can contribute to an
+// input pixel. A cubic output taps input positions floor(src) - 1 .. floor(src) + 2,
+// so input `p` can be reached when floor(src) is in [p - 2, p + 1].
+template <typename accscalar_t>
+__device__ __forceinline__ void compute_output_range_cubic(
+    const int input_pos,
+    const CubicScale<accscalar_t> scale,
+    const int output_size,
+    const bool align_corners,
+    int& min_output,
+    int& max_output) {
+  if (scale.scale == static_cast<accscalar_t>(0)) {
+    min_output = 0;
+    max_output = output_size - 1;
+    return;
+  }
+
+  accscalar_t lo, hi;
+  if (align_corners) {
+    lo = static_cast<accscalar_t>(input_pos - 2) * scale.inv_scale;
+    hi = static_cast<accscalar_t>(input_pos + 2) * scale.inv_scale;
+  } else {
+    // Invert src = scale * (out + 0.5) - 0.5 over src in [input_pos - 2, input_pos + 2).
+    lo = (static_cast<accscalar_t>(input_pos) - static_cast<accscalar_t>(1.5)) *
+            scale.inv_scale -
+        static_cast<accscalar_t>(0.5);
+    hi = (static_cast<accscalar_t>(input_pos) + static_cast<accscalar_t>(2.5)) *
+            scale.inv_scale -
+        static_cast<accscalar_t>(0.5);
+  }
+  const int min_output_bound = static_cast<int>(std::ceil(lo));
+  const int max_output_bound = static_cast<int>(std::floor(hi));
+  // The inverse bounds above are rounded in accscalar_t. Include one extra output on
+  // each side and filter by exact interpolation participation below.
+  min_output = min_output_bound > 0 ? min_output_bound - 1 : 0;
+  max_output = max_output_bound < output_size - 1 ? max_output_bound + 1 : output_size - 1;
+}
+
+// The bounds above overshoot by at most one output per side; step them in so a
+// single tap per output is enumerated without extra iterations. Callers still
+// filter each visit, so an untrimmed bound only costs work, never correctness.
+template <typename accscalar_t>
+__device__ __forceinline__ void trim_output_range_cubic(
+    const int input_pos,
+    const accscalar_t scale,
+    const bool align_corners,
+    int& min_output,
+    int& max_output) {
+  const accscalar_t lo = static_cast<accscalar_t>(input_pos - 2);
+  const accscalar_t hi = static_cast<accscalar_t>(input_pos + 2);
+  if (min_output <= max_output &&
+      area_pixel_compute_source_index<accscalar_t>(
+          scale, min_output, align_corners, /*cubic=*/true) < lo) {
+    ++min_output;
+  }
+  if (min_output <= max_output &&
+      area_pixel_compute_source_index<accscalar_t>(
+          scale, max_output, align_corners, /*cubic=*/true) >= hi) {
+    --max_output;
+  }
+}
+
+// The cubic taps of an output pixel whose source position is `src` read inputs
+// at distance |j - 1 - (src - floor(src))| for j in [0, 4), i.e. at the distance
+// between the input and the source position. Away from the borders exactly one
+// tap lands on a given input, so its weight follows from that distance alone.
+template <typename accscalar_t>
+__device__ __forceinline__ accscalar_t cubic_weight(const accscalar_t dist) {
+  const accscalar_t A = -0.75;
+  if (dist <= static_cast<accscalar_t>(1)) {
+    return cubic_convolution1<accscalar_t>(dist, A);
+  }
+  return cubic_convolution2<accscalar_t>(dist, A);
+}
+
+// Geometry shared by the gather kernels. The gather runs on the channels-last
+// layout, where the channels of a pixel are contiguous, so `vec_size` of them
+// load and store as one vector and their interpolation weight is computed once.
+template <typename accscalar_t>
+struct CubicGeometry {
+  int height1;
+  int width1;
+  int height2;
+  int width2;
+  int channels;
+  CubicScale<accscalar_t> h_scale;
+  CubicScale<accscalar_t> w_scale;
+  bool align_corners;
+};
+
+// Offset of pixel (h, w), channel block starting at `c`, in a channels-last
+// (NHWC) tensor with the given height, width and channels.
+template <typename index_t>
+__device__ __forceinline__ index_t nhwc_offset(
+    const index_t n,
+    const int h,
+    const int w,
+    const int c,
+    const int height,
+    const int width,
+    const int channels) {
+  return ((n * height + h) * width + w) * channels + c;
+}
+
+// Accumulates the `vec_size` channels held at `src` into `acc`, scaled by the
+// interpolation weight of the tap, which the channels share.
+template <typename scalar_t, typename accscalar_t, int vec_size>
+__device__ __forceinline__ void accumulate_channel_vector(
+    accscalar_t (&acc)[vec_size],
+    const scalar_t* __restrict__ src,
+    const accscalar_t weight) {
+  using vector_t = memory::aligned_vector<scalar_t, vec_size>;
+  const vector_t value = *reinterpret_cast<const vector_t*>(src);
+#pragma unroll
+  for (int lane = 0; lane < vec_size; ++lane) {
+    acc[lane] += weight * static_cast<accscalar_t>(value.val[lane]);
+  }
+}
+
+// Stores the `vec_size` channels held in `acc` to `dst` as one vector.
+template <typename scalar_t, typename accscalar_t, int vec_size>
+__device__ __forceinline__ void store_channel_vector(
+    scalar_t* __restrict__ dst,
+    const accscalar_t (&acc)[vec_size]) {
+  using vector_t = memory::aligned_vector<scalar_t, vec_size>;
+  vector_t value;
+#pragma unroll
+  for (int lane = 0; lane < vec_size; ++lane) {
+    value.val[lane] = static_cast<scalar_t>(acc[lane]);
+  }
+  *reinterpret_cast<vector_t*>(dst) = value;
+}
+
+// Number of input columns one thread gathers. The taps of neighbouring columns
+// overlap, so a group of them shares an output window: the row weight is
+// computed once for the group and each output row/column is loaded once and
+// accumulated into every column of the group that reads it, instead of once per
+// column. The halo of the group is the part of the shared window that only some
+// of its columns read.
+constexpr int kGatherTileW = 4;
+
+// Interior group of `tile_w` consecutive input columns in one row. Only the
+// columns that are interior may use this: the clamped taps of a border column
+// need the tap enumeration.
+template <typename scalar_t, typename accscalar_t, typename index_t, int vec_size, int tile_w>
+__device__ __forceinline__ void cubic_gather_group_inner_nhwc(
+    const index_t n,
+    const int h1,
+    const int w1,
+    const int c,
+    const CubicGeometry<accscalar_t>& g,
+    const scalar_t* __restrict__ odata,
+    accscalar_t (&acc)[tile_w][vec_size]) {
+  int h2_min, h2_max, w2_min, w2_max, last_w2_min, last_w2_max;
+  compute_output_range_cubic<accscalar_t>(
+      h1, g.h_scale, g.height2, g.align_corners, h2_min, h2_max);
+  compute_output_range_cubic<accscalar_t>(
+      w1, g.w_scale, g.width2, g.align_corners, w2_min, w2_max);
+  compute_output_range_cubic<accscalar_t>(
+      w1 + tile_w - 1, g.w_scale, g.width2, g.align_corners, last_w2_min, last_w2_max);
+  // The source position grows with the input column, so the window of the group
+  // spans from the first column's window to the last column's.
+  w2_min = min(w2_min, last_w2_min);
+  w2_max = max(w2_max, last_w2_max);
+
+  const accscalar_t h_lo = static_cast<accscalar_t>(h1 - 2);
+  const accscalar_t h_hi = static_cast<accscalar_t>(h1 + 2);
+  for (int h2 = h2_min; h2 <= h2_max; h2++) {
+    const accscalar_t h1r = area_pixel_compute_source_index<accscalar_t>(
+        g.h_scale.scale, h2, g.align_corners, /*cubic=*/true);
+    if (h1r < h_lo || h1r >= h_hi) {
+      continue;
+    }
+    const accscalar_t y_coeff =
+        cubic_weight<accscalar_t>(fabs(h1r - static_cast<accscalar_t>(h1)));
+    const scalar_t* orow =
+        odata + nhwc_offset(n, h2, w2_min, c, g.height2, g.width2, g.channels);
+    for (int w2 = w2_min; w2 <= w2_max; w2++, orow += g.channels) {
+      const accscalar_t w1r = area_pixel_compute_source_index<accscalar_t>(
+          g.w_scale.scale, w2, g.align_corners, /*cubic=*/true);
+#pragma unroll
+      for (int k = 0; k < tile_w; k++) {
+        if (w1r < static_cast<accscalar_t>(w1 + k - 2) ||
+            w1r >= static_cast<accscalar_t>(w1 + k + 2)) {
+          continue;
+        }
+        const accscalar_t x_coeff = cubic_weight<accscalar_t>(
+            fabs(w1r - static_cast<accscalar_t>(w1 + k)));
+        accumulate_channel_vector<scalar_t, accscalar_t, vec_size>(
+            acc[k], orow, y_coeff * x_coeff);
+      }
+    }
+  }
+}
+
+// Interior input pixel: gathered by a single tap per axis, at the distance
+// between the source position and the pixel, which is the common case and much
+// cheaper than enumerating the four taps.
+template <typename scalar_t, typename accscalar_t, typename index_t, int vec_size>
+__device__ __forceinline__ void cubic_gather_inner_nhwc(
+    const index_t n,
+    const int h1,
+    const int w1,
+    const int c,
+    const CubicGeometry<accscalar_t>& g,
+    const scalar_t* __restrict__ odata,
+    accscalar_t (&acc)[vec_size]) {
+  int h2_min, h2_max, w2_min, w2_max;
+  compute_output_range_cubic<accscalar_t>(
+      h1, g.h_scale, g.height2, g.align_corners, h2_min, h2_max);
+  compute_output_range_cubic<accscalar_t>(
+      w1, g.w_scale, g.width2, g.align_corners, w2_min, w2_max);
+  trim_output_range_cubic<accscalar_t>(
+      h1, g.h_scale.scale, g.align_corners, h2_min, h2_max);
+  trim_output_range_cubic<accscalar_t>(
+      w1, g.w_scale.scale, g.align_corners, w2_min, w2_max);
+  // An output reads this input iff its source position is within two pixels.
+  const accscalar_t h_lo = static_cast<accscalar_t>(h1 - 2);
+  const accscalar_t h_hi = static_cast<accscalar_t>(h1 + 2);
+  const accscalar_t w_lo = static_cast<accscalar_t>(w1 - 2);
+  const accscalar_t w_hi = static_cast<accscalar_t>(w1 + 2);
+  for (int h2 = h2_min; h2 <= h2_max; h2++) {
+    const accscalar_t h1r = area_pixel_compute_source_index<accscalar_t>(
+        g.h_scale.scale, h2, g.align_corners, /*cubic=*/true);
+    if (h1r < h_lo || h1r >= h_hi) {
+      continue;
+    }
+    const accscalar_t y_coeff =
+        cubic_weight<accscalar_t>(fabs(h1r - static_cast<accscalar_t>(h1)));
+    const scalar_t* orow =
+        odata + nhwc_offset(n, h2, w2_min, c, g.height2, g.width2, g.channels);
+    for (int w2 = w2_min; w2 <= w2_max; w2++, orow += g.channels) {
+      const accscalar_t w1r = area_pixel_compute_source_index<accscalar_t>(
+          g.w_scale.scale, w2, g.align_corners, /*cubic=*/true);
+      if (w1r < w_lo || w1r >= w_hi) {
+        continue;
+      }
+      const accscalar_t x_coeff =
+          cubic_weight<accscalar_t>(fabs(w1r - static_cast<accscalar_t>(w1)));
+      accumulate_channel_vector<scalar_t, accscalar_t, vec_size>(
+          acc, orow, y_coeff * x_coeff);
+    }
+  }
+}
+
+// Border input pixel, which can be read by several taps that clamping folds
+// onto the same position; each of them contributes separately.
+template <typename scalar_t, typename accscalar_t, typename index_t, int vec_size>
+__device__ __forceinline__ void cubic_gather_border_nhwc(
+    const index_t n,
+    const int h1,
+    const int w1,
+    const int c,
+    const CubicGeometry<accscalar_t>& g,
+    const scalar_t* __restrict__ odata,
+    accscalar_t (&acc)[vec_size]) {
+  int h2_min, h2_max, w2_min, w2_max;
+  compute_output_range_cubic<accscalar_t>(
+      h1, g.h_scale, g.height2, g.align_corners, h2_min, h2_max);
+  compute_output_range_cubic<accscalar_t>(
+      w1, g.w_scale, g.width2, g.align_corners, w2_min, w2_max);
+
+  for (int h2 = h2_min; h2 <= h2_max; h2++) {
+    const accscalar_t h1r = area_pixel_compute_source_index<accscalar_t>(
+        g.h_scale.scale, h2, g.align_corners, /*cubic=*/true);
+    const int h1_base = static_cast<int>(floorf(h1r));
+    accscalar_t y_coeffs[4];
+    get_cubic_upsampling_coefficients<accscalar_t>(y_coeffs, h1r - h1_base);
+
+    int y_taps[4];
+    int y_count = 0;
+    for (int i = 0; i < 4; i++) {
+      if (max(min(h1_base - 1 + i, g.height1 - 1), 0) == h1) {
+        y_taps[y_count++] = i;
+      }
+    }
+    if (y_count == 0) {
+      continue;
+    }
+
+    const scalar_t* orow =
+        odata + nhwc_offset(n, h2, w2_min, c, g.height2, g.width2, g.channels);
+    for (int w2 = w2_min; w2 <= w2_max; w2++, orow += g.channels) {
+      const accscalar_t w1r = area_pixel_compute_source_index<accscalar_t>(
+          g.w_scale.scale, w2, g.align_corners, /*cubic=*/true);
+      const int w1_base = static_cast<int>(floorf(w1r));
+      accscalar_t x_coeffs[4];
+      get_cubic_upsampling_coefficients<accscalar_t>(x_coeffs, w1r - w1_base);
+
+      for (int j = 0; j < 4; j++) {
+        if (max(min(w1_base - 1 + j, g.width1 - 1), 0) != w1) {
+          continue;
+        }
+        for (int yi = 0; yi < y_count; yi++) {
+          const accscalar_t weight = y_coeffs[y_taps[yi]] * x_coeffs[j];
+          accumulate_channel_vector<scalar_t, accscalar_t, vec_size>(
+              acc, orow, weight);
+        }
+      }
+    }
+  }
+}
+
+// Input-centric gather over the channels-last layout: each thread owns one
+// input pixel and `vec_size` of its channels, and accumulates the contributions
+// of all output elements that read it in a fixed order, so no atomics are
+// required. A thread owns `tile_w` consecutive pixels of a row, so that the
+// pixels share one pass over their combined output window and, along the row,
+// the taps they have in common.
+template <
+    typename scalar_t,
+    typename accscalar_t,
+    typename index_t,
+    int vec_size,
+    int tile_w>
+C10_LAUNCH_BOUNDS_1(1024)
+__global__ void upsample_bicubic2d_backward_gather_nhwc_out_frame(
+    const index_t numel,
+    const CubicGeometry<accscalar_t> geometry,
+    scalar_t* __restrict__ idata,
+    const scalar_t* __restrict__ odata) {
+  const int channel_vectors = geometry.channels / vec_size;
+  const int width1_tiles = (geometry.width1 + tile_w - 1) / tile_w;
+  for (index_t index = static_cast<index_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       index < numel;
+       index += static_cast<index_t>(blockDim.x) * gridDim.x) {
+    index_t rest = index;
+    const int c = static_cast<int>(rest % channel_vectors) * vec_size;
+    rest /= channel_vectors;
+    const int w1 = static_cast<int>(rest % width1_tiles) * tile_w;
+    rest /= width1_tiles;
+    const int h1 = static_cast<int>(rest % geometry.height1);
+    const index_t n = rest / geometry.height1;
+
+    const bool interior_h = h1 > 0 && h1 < geometry.height1 - 1;
+    scalar_t* dst = idata +
+        nhwc_offset(n, h1, w1, c, geometry.height1, geometry.width1, geometry.channels);
+    if (interior_h && w1 > 0 && w1 + tile_w < geometry.width1) {
+      accscalar_t acc[tile_w][vec_size] = {};
+      cubic_gather_group_inner_nhwc<scalar_t, accscalar_t, index_t, vec_size, tile_w>(
+          n, h1, w1, c, geometry, odata, acc);
+#pragma unroll
+      for (int k = 0; k < tile_w; ++k, dst += geometry.channels) {
+        store_channel_vector<scalar_t, accscalar_t, vec_size>(dst, acc[k]);
+      }
+    } else {
+      // Partial tile, or a tile touching a border, where clamping folds several
+      // taps onto one pixel and those have to be enumerated. The last tile of a
+      // row is short unless the width is a multiple of tile_w.
+      const int count = min(tile_w, geometry.width1 - w1);
+      for (int k = 0; k < count; ++k, dst += geometry.channels) {
+        const int w1k = w1 + k;
+        accscalar_t acc[vec_size] = {};
+        if (interior_h && w1k > 0 && w1k < geometry.width1 - 1) {
+          cubic_gather_inner_nhwc<scalar_t, accscalar_t, index_t, vec_size>(
+              n, h1, w1k, c, geometry, odata, acc);
+        } else {
+          cubic_gather_border_nhwc<scalar_t, accscalar_t, index_t, vec_size>(
+              n, h1, w1k, c, geometry, odata, acc);
+        }
+        store_channel_vector<scalar_t, accscalar_t, vec_size>(dst, acc);
+      }
+    }
+  }
+}
+
+template <typename scalar_t, typename accscalar_t>
+struct BicubicGatherArgs {
+  int nbatch;
+  CubicGeometry<accscalar_t> geometry;
+  int num_threads;
+  cudaStream_t stream;
+  scalar_t* idata;
+  const scalar_t* odata;
+};
+
+template <typename scalar_t, typename accscalar_t, typename index_t, int vec_size>
+static void launch_upsample_bicubic2d_backward_gather(
+    const BicubicGatherArgs<scalar_t, accscalar_t>& args) {
+  const int channel_vectors = args.geometry.channels / vec_size;
+  const size_t width1_tiles = ceil_div(args.geometry.width1, kGatherTileW);
+  const size_t numel = static_cast<size_t>(args.nbatch) * args.geometry.height1 *
+      width1_tiles * channel_vectors;
+  const size_t max_grid = static_cast<size_t>(
+      at::cuda::getCurrentDeviceProperties()->maxGridSize[0]);
+  const size_t num_blocks = std::min(
+      ceil_div(numel, static_cast<size_t>(args.num_threads)), max_grid);
+  upsample_bicubic2d_backward_gather_nhwc_out_frame<
+      scalar_t, accscalar_t, index_t, vec_size, kGatherTileW>
+      <<<num_blocks, args.num_threads, 0, args.stream>>>(
+          static_cast<index_t>(numel),
+          args.geometry,
+          args.idata,
+          args.odata);
+}
+
+#endif
 
 template <typename scalar_t, typename accscalar_t>
 C10_LAUNCH_BOUNDS_1(1024)
@@ -364,6 +776,113 @@ static void upsample_bicubic2d_backward_out_cuda_template(
       });
 }
 
+#ifndef USE_ROCM
+static void upsample_bicubic2d_backward_out_cuda_template_deterministic(
+    const Tensor& grad_input,
+    const Tensor& grad_output_,
+    IntArrayRef output_size,
+    IntArrayRef input_size,
+    bool align_corners,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  TensorArg grad_input_arg{grad_input, "grad_input", 1},
+      grad_output_arg{grad_output_, "grad_output_", 2};
+  checkAllSameGPU(__func__, {grad_output_arg, grad_input_arg});
+
+  const int output_height = output_size[0];
+  const int output_width = output_size[1];
+  const int nbatch = input_size[0];
+  const int channels = input_size[1];
+  const int input_height = input_size[2];
+  const int input_width = input_size[3];
+
+  if (grad_input.numel() == 0) {
+    return;
+  }
+
+  if (grad_output_.sizes() == grad_input.sizes()) {
+    grad_input.copy_(grad_output_);
+    return;
+  }
+
+  const int num_threads = std::min(
+      at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock, 1024);
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::ScalarType::Half, at::ScalarType::BFloat16,
+      grad_output_.scalar_type(), "upsample_bicubic2d_backward_gather", [&] {
+    using accscalar_t = at::acc_type<scalar_t, true>;
+
+    const accscalar_t rheight = area_pixel_compute_scale<accscalar_t>(
+        input_height, output_height, align_corners, scales_h);
+    const accscalar_t rwidth = area_pixel_compute_scale<accscalar_t>(
+        input_width, output_width, align_corners, scales_w);
+    // A zero scale means the axis has a single output that reads every input;
+    // keep the reciprocal finite so the device side can rely on it.
+    const accscalar_t irheight = rheight > 0 ? 1 / rheight : 1;
+    const accscalar_t irwidth = rwidth > 0 ? 1 / rwidth : 1;
+    const CubicScale<accscalar_t> h_scale{rheight, irheight};
+    const CubicScale<accscalar_t> w_scale{rwidth, irwidth};
+
+    // The gather runs on the channels-last layout, where the channels of a pixel
+    // are contiguous and can be loaded as one vector; other layouts are
+    // transposed into it and back.
+    const bool channels_last = grad_input.is_contiguous(at::MemoryFormat::ChannelsLast);
+    Tensor grad_input_nhwc = channels_last
+        ? grad_input
+        : at::empty(
+              grad_input.sizes(),
+              grad_input.options().memory_format(at::MemoryFormat::ChannelsLast));
+    Tensor grad_output = grad_output_.contiguous(at::MemoryFormat::ChannelsLast);
+
+    constexpr int max_vec_size = 16 / sizeof(scalar_t);
+    const bool vectorized = max_vec_size > 1 && channels % max_vec_size == 0 &&
+        memory::can_vectorize_up_to<scalar_t>(reinterpret_cast<const char*>(
+            grad_input_nhwc.const_data_ptr<scalar_t>())) >= max_vec_size &&
+        memory::can_vectorize_up_to<scalar_t>(reinterpret_cast<const char*>(
+            grad_output.const_data_ptr<scalar_t>())) >= max_vec_size;
+
+    BicubicGatherArgs<scalar_t, accscalar_t> args;
+    args.nbatch = nbatch;
+    args.geometry.height1 = input_height;
+    args.geometry.width1 = input_width;
+    args.geometry.height2 = output_height;
+    args.geometry.width2 = output_width;
+    args.geometry.channels = channels;
+    args.geometry.h_scale = h_scale;
+    args.geometry.w_scale = w_scale;
+    args.geometry.align_corners = align_corners;
+    args.num_threads = num_threads;
+    args.stream = stream;
+    args.idata = grad_input_nhwc.mutable_data_ptr<scalar_t>();
+    args.odata = grad_output.const_data_ptr<scalar_t>();
+
+    if (canUse32BitIndexMath(grad_input_nhwc) && canUse32BitIndexMath(grad_output)) {
+      if (vectorized) {
+        launch_upsample_bicubic2d_backward_gather<
+            scalar_t, accscalar_t, int32_t, max_vec_size>(args);
+      } else {
+        launch_upsample_bicubic2d_backward_gather<
+            scalar_t, accscalar_t, int32_t, 1>(args);
+      }
+    } else {
+      if (vectorized) {
+        launch_upsample_bicubic2d_backward_gather<
+            scalar_t, accscalar_t, int64_t, max_vec_size>(args);
+      } else {
+        launch_upsample_bicubic2d_backward_gather<
+            scalar_t, accscalar_t, int64_t, 1>(args);
+      }
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    if (!channels_last) {
+      grad_input.copy_(grad_input_nhwc);
+    }
+  });
+}
+#endif
+
 } // namespace
 
 TORCH_IMPL_FUNC(upsample_bicubic2d_out_cuda) (
@@ -384,11 +903,23 @@ TORCH_IMPL_FUNC(upsample_bicubic2d_backward_out_cuda) (
     std::optional<double> scales_h,
     std::optional<double> scales_w,
     const Tensor& grad_input) {
+#ifdef USE_ROCM
   // See Note [Writing Nondeterministic Operations]
   // Nondeterministic because of atomicAdd usage
   globalContext().alertNotDeterministic("upsample_bicubic2d_backward_out_cuda");
   upsample_bicubic2d_backward_out_cuda_template(
       grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
+#else
+  // See Note [Enabling Deterministic Operations]
+  // Use alternate implementation which avoids atomicAdd
+  if (globalContext().deterministicAlgorithms()) {
+    upsample_bicubic2d_backward_out_cuda_template_deterministic(
+        grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
+  } else {
+    upsample_bicubic2d_backward_out_cuda_template(
+        grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
+  }
+#endif
 }
 
 } // namespace at::native
