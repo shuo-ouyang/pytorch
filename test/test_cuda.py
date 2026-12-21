@@ -113,6 +113,7 @@ from torch.testing._internal.common_utils import (
     TEST_CUDA,
     TEST_CUDA_GRAPH,
     TEST_NUMPY,
+    TEST_WITH_ASAN,
     TEST_WITH_ROCM,
     TEST_WITH_SLOW,
     TestCase,
@@ -485,6 +486,96 @@ class TestCuda(TestCase):
             thread.start()
         for thread in threads:
             thread.join()
+
+    @unittest.skipIf(
+        TEST_WITH_ROCM or TEST_WITH_ASAN or not IS_LINUX,
+        "requires LD_PRELOAD with glibc malloc on CUDA",
+    )
+    def test_pinned_memory_with_cudaregister_failure_frees_memory(self):
+        import shutil
+
+        if os.environ.get("LD_PRELOAD"):
+            self.skipTest("LD_PRELOAD is already set")
+        cc = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
+        if cc is None:
+            self.skipTest("no C compiler available")
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+        except OSError:
+            self.skipTest("no glibc available")
+        if not hasattr(libc, "mallinfo2"):
+            self.skipTest("libc.mallinfo2 not available")
+        shim_src = """
+#include <stddef.h>
+
+/* cudaError_t is an int-sized enum; 2 is cudaErrorMemoryAllocation. */
+int cudaHostRegister(void* ptr, size_t size, unsigned int flags) {
+  (void)ptr;
+  (void)size;
+  (void)flags;
+  return 2;
+}
+"""
+        script = """
+import ctypes
+import torch
+
+libc = ctypes.CDLL("libc.so.6")
+
+class Mallinfo2(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_size_t) for name in (
+        "arena", "ordblks", "smblks", "hblks", "hblkhd",
+        "usmblks", "fsmblks", "uordblks", "fordblks", "keepcost")]
+
+libc.mallinfo2.restype = Mallinfo2
+
+def in_use_bytes():
+    m = libc.mallinfo2()
+    return m.uordblks + m.hblkhd
+
+# Warm up the allocator and CUDA context without the host register path.
+torch.empty(1024, pin_memory=True)
+torch.cuda.memory._set_allocator_settings("pinned_use_cuda_host_register:True")
+size = 8 << 20
+before = in_use_bytes()
+for _ in range(4):
+    try:
+        torch.empty(size, dtype=torch.uint8, pin_memory=True)
+    except RuntimeError as e:
+        assert "CUDA error" in str(e), e
+    else:
+        raise AssertionError("expected pin_memory to fail")
+print(in_use_bytes() - before)
+"""
+        with tempfile.TemporaryDirectory() as d:
+            src_file = os.path.join(d, "fail_host_register.c")
+            so_file = os.path.join(d, "fail_host_register.so")
+            with open(src_file, "w", encoding="utf-8") as f:
+                f.write(shim_src)
+            r = subprocess.run(
+                [cc, "-shared", "-fPIC", "-o", so_file, src_file],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            env = os.environ.copy()
+            env["LD_PRELOAD"] = so_file
+            for var in (
+                "PYTORCH_CUDA_ALLOC_CONF",
+                "PYTORCH_HIP_ALLOC_CONF",
+                "PYTORCH_ALLOC_CONF",
+            ):
+                env.pop(var, None)
+            out = subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(out.returncode, 0, out.stderr)
+            leaked = int(out.stdout.strip().splitlines()[-1])
+            # Each failed 8 MiB registration used to leak 8 MiB of heap.
+            self.assertLess(leaked, 1 << 20, f"leaked {leaked} bytes")
 
     @serialTest()
     def test_host_memory_stats(self):

@@ -5,6 +5,7 @@
 #include <c10/cuda/CUDAAllocatorConfig.h>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/util/Gauge.h>
+#include <c10/util/ScopeExit.h>
 
 #include <cuda_runtime_api.h>
 #include <future>
@@ -309,6 +310,18 @@ struct CUDACachingHostAllocatorImpl
     // can minimize the cost for the cuda global lock.
     // NOLINTNEXTLINE(cppcoreguidelines-no-malloc)
     *ptr = std::malloc(roundSize);
+    TORCH_CHECK(
+        *ptr != nullptr,
+        "Failed to allocate ",
+        roundSize,
+        " bytes of host memory");
+    // No block owns this memory until cudaHostRegister succeeds, so free it if
+    // anything below throws rather than leaking it.
+    auto free_on_error = c10::make_scope_exit([&] {
+      // NOLINTNEXTLINE(cppcoreguidelines-no-malloc)
+      std::free(*ptr);
+      *ptr = nullptr;
+    });
 
     // Parallelize the mapping/registering of pages to reduce wall time
     size_t pageSize = (1 << 12); // 4kB pages
@@ -359,6 +372,7 @@ struct CUDACachingHostAllocatorImpl
     } else {
       AT_CUDA_CHECK(cudaHostRegister(*ptr, roundSize, cudaHostRegisterDefault));
     }
+    free_on_error.release();
   }
 
   CUDAStream get_current_stream() const override {
