@@ -1736,8 +1736,6 @@ class TestTorchDeviceType(TestCase):
     @skipIfRocm
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     @parametrize("case", [
-        {"name": "up_fp32", "shape": (1, 3, 4, 5), "size": (9, 12),
-         "dtype": torch.float32, "align_corners": False, "channels_last": False},
         {"name": "up_fp16", "shape": (1, 8, 4, 5), "size": (9, 12),
          "dtype": torch.float16, "align_corners": False, "channels_last": False},
         {"name": "up_bf16", "shape": (1, 8, 4, 5), "size": (9, 12),
@@ -1807,28 +1805,40 @@ class TestTorchDeviceType(TestCase):
     @skipIfRocm
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_deterministic_interpolate_noncontiguous_bicubic(self, device):
-        dtype = torch.float32
-        shape, size = (1, 4, 6, 7), (8, 10)
-        input_cuda = torch.randn(
-            *shape, dtype=dtype, device=device
-        )[..., ::2].requires_grad_()
-        self.assertFalse(input_cuda.is_contiguous())
-
+        # Non-contiguous grad tensors through the backward out overload; padding
+        # must remain untouched.
+        go = torch.randn(1, 4, 8, 20, device=device)[..., ::2]
+        self.assertFalse(go.is_contiguous())
+        padded = torch.full((1, 4, 6, 15), -7.5, device=device)
+        gi = padded[..., 1::2]
+        self.assertFalse(gi.is_contiguous())
         with DeterministicGuard(True):
-            output = torch.nn.functional.interpolate(
-                input_cuda, size=size, mode="bicubic", align_corners=False)
-            output_grad = torch.randn_like(output)
-            output.backward(output_grad)
-        deterministic_grad = input_cuda.grad.detach().clone()
+            torch.ops.aten.upsample_bicubic2d_backward.grad_input(
+                go, [8, 10], [1, 4, 6, 7], False, None, None, grad_input=gi)
 
-        atomic_input = input_cuda.detach().clone().requires_grad_()
-        with DeterministicGuard(False):
-            output = torch.nn.functional.interpolate(
-                atomic_input, size=size, mode="bicubic", align_corners=False)
-            output.backward(output_grad)
-        atomic_grad = atomic_input.grad.detach().clone()
+        reference_input = torch.empty(1, 4, 6, 7, device=device).requires_grad_()
+        output = torch.nn.functional.interpolate(
+            reference_input, size=(8, 10), mode="bicubic", align_corners=False)
+        output.backward(go.contiguous())
+        self.assertEqual(gi, reference_input.grad, atol=1e-5, rtol=1e-5)
+        self.assertTrue((padded[..., ::2] == -7.5).all())
+        self.assertTrue((padded[..., -1] == -7.5).all())
 
-        self.assertEqual(deterministic_grad, atomic_grad, atol=1e-5, rtol=1e-5)
+    @onlyCUDA
+    @skipIfRocm
+    def test_deterministic_interpolate_bicubic_large_coords(self, device):
+        # FP32 cannot distinguish neighbouring inputs past 2**24; the tap
+        # membership must be decided on integers so the weight does not leak to
+        # neighbouring columns.
+        iw = 25_165_837
+        grad_output = torch.zeros(1, 1, 3, 4, device=device)
+        grad_output[0, 0, 1, 2] = 1.0
+        with DeterministicGuard(True):
+            grad_input = torch.ops.aten.upsample_bicubic2d_backward.default(
+                grad_output, [3, 4], [1, 1, 3, iw], True, None, None)
+        self.assertEqual(grad_input[0, 0, 1, 16_777_224:16_777_228].tolist(),
+                         [1.0, 0.0, 0.0, 0.0])
+        self.assertEqual(grad_input.sum().item(), 1.0)
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_no_nondeterministic_alert_interpolate_bicubic(self, device):

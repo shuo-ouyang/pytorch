@@ -1,5 +1,6 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <cstdint>
+#include <limits>
 #include <ATen/core/Tensor.h>
 #include <ATen/AccumulateType.h>
 #include <ATen/ceil_div.h>
@@ -54,8 +55,8 @@ __device__ __forceinline__ void compute_output_range_cubic(
 
   accscalar_t lo, hi;
   if (align_corners) {
-    lo = static_cast<accscalar_t>(input_pos - 2) * scale.inv_scale;
-    hi = static_cast<accscalar_t>(input_pos + 2) * scale.inv_scale;
+    lo = (static_cast<accscalar_t>(input_pos) - 2) * scale.inv_scale;
+    hi = (static_cast<accscalar_t>(input_pos) + 2) * scale.inv_scale;
   } else {
     // Invert src = scale * (out + 0.5) - 0.5 over src in [input_pos - 2, input_pos + 2).
     lo = (static_cast<accscalar_t>(input_pos) - static_cast<accscalar_t>(1.5)) *
@@ -65,15 +66,25 @@ __device__ __forceinline__ void compute_output_range_cubic(
             scale.inv_scale -
         static_cast<accscalar_t>(0.5);
   }
-  const int min_output_bound = static_cast<int>(std::ceil(lo));
-  const int max_output_bound = static_cast<int>(std::floor(hi));
-  // The inverse bounds above are rounded in accscalar_t. Include one extra output on
-  // each side and filter by exact interpolation participation below.
+  // The inverse bounds are rounded in accscalar_t and their magnitude is not
+  // bounded by the sizes, so clamp them before narrowing to int.
+  const int min_output_bound = lo < static_cast<accscalar_t>(1)
+      ? 1
+      : static_cast<int>(std::min(
+            static_cast<int64_t>(std::ceil(lo)),
+            static_cast<int64_t>(output_size)));
+  const int max_output_bound = hi < static_cast<accscalar_t>(0)
+      ? -1
+      : static_cast<int>(std::min(
+            static_cast<int64_t>(std::floor(hi)),
+            static_cast<int64_t>(output_size - 1)));
+  // The bounds above are rounded in accscalar_t. Include extra outputs on each
+  // side and filter by exact interpolation participation below.
   min_output = min_output_bound > 0 ? min_output_bound - 1 : 0;
   max_output = max_output_bound < output_size - 1 ? max_output_bound + 1 : output_size - 1;
 }
 
-// The bounds above overshoot by at most one output per side; step them in so a
+// The bounds above overshoot by at least one output per side; step them in so a
 // single tap per output is enumerated without extra iterations. Callers still
 // filter each visit, so an untrimmed bound only costs work, never correctness.
 template <typename accscalar_t>
@@ -108,6 +119,40 @@ __device__ __forceinline__ accscalar_t cubic_weight(const accscalar_t dist) {
     return cubic_convolution1<accscalar_t>(dist, A);
   }
   return cubic_convolution2<accscalar_t>(dist, A);
+}
+
+// The tap index (0..3) that input `input_pos` holds for an output whose source
+// position is `src`, or -1 when the input is not a tap of that output. The
+// membership is decided on integers: for large sizes fp32 cannot distinguish
+// neighbouring inputs, so a distance computed from the rounded coordinate is
+// wrong (it can reach the convolution's second branch with dist 4 and yield a
+// nonzero weight for an input that is not a tap at all).
+template <typename accscalar_t>
+__device__ __forceinline__ int cubic_input_tap(
+    const accscalar_t src,
+    const int input_pos) {
+  const accscalar_t floored = std::floor(src);
+  const int64_t base = static_cast<int64_t>(floored);
+  const int64_t tap = static_cast<int64_t>(input_pos) - base + 1;
+  if (tap < 0 || tap >= 4) {
+    return -1;
+  }
+  return static_cast<int>(tap);
+}
+
+// The interpolation weight of tap `tap` for a source position with the given
+// fractional part, matching get_cubic_upsampling_coefficients.
+template <typename accscalar_t>
+__device__ __forceinline__ accscalar_t cubic_tap_coefficient(
+    const accscalar_t t,
+    const int tap) {
+  const accscalar_t A = -0.75;
+  switch (tap) {
+    case 0: return cubic_convolution2<accscalar_t>(t + 1, A);
+    case 1: return cubic_convolution1<accscalar_t>(t, A);
+    case 2: return cubic_convolution1<accscalar_t>(1 - t, A);
+    default: return cubic_convolution2<accscalar_t>(2 - t, A);
+  }
 }
 
 // Geometry shared by the gather kernels. The gather runs on the channels-last
@@ -203,12 +248,12 @@ __device__ __forceinline__ void cubic_gather_group_inner_nhwc(
           g.w_scale.scale, w2, g.align_corners, /*cubic=*/true);
 #pragma unroll
       for (int k = 0; k < tile_w; k++) {
-        if (w1r < static_cast<accscalar_t>(w1 + k - 2) ||
-            w1r >= static_cast<accscalar_t>(w1 + k + 2)) {
+        const int tap = cubic_input_tap<accscalar_t>(w1r, w1 + k);
+        if (tap < 0) {
           continue;
         }
-        const accscalar_t x_coeff = cubic_weight<accscalar_t>(
-            fabs(w1r - static_cast<accscalar_t>(w1 + k)));
+        const accscalar_t x_coeff = cubic_tap_coefficient<accscalar_t>(
+            w1r - std::floor(w1r), tap);
         accumulate_channel_vector<scalar_t, accscalar_t, vec_size>(
             acc[k], orow, y_coeff * x_coeff);
       }
@@ -218,7 +263,8 @@ __device__ __forceinline__ void cubic_gather_group_inner_nhwc(
 
 // Interior input pixel: gathered by a single tap per axis, at the distance
 // between the source position and the pixel, which is the common case and much
-// cheaper than enumerating the four taps.
+// cheaper than enumerating the four taps. Only usable when input coordinates
+// are exactly representable in accscalar_t; large sizes take the border path.
 template <typename scalar_t, typename accscalar_t, typename index_t, int vec_size>
 __device__ __forceinline__ void cubic_gather_inner_nhwc(
     const index_t n,
@@ -286,14 +332,15 @@ __device__ __forceinline__ void cubic_gather_border_nhwc(
   for (int h2 = h2_min; h2 <= h2_max; h2++) {
     const accscalar_t h1r = area_pixel_compute_source_index<accscalar_t>(
         g.h_scale.scale, h2, g.align_corners, /*cubic=*/true);
-    const int h1_base = static_cast<int>(std::floor(h1r));
+    const accscalar_t h1_floored = std::floor(h1r);
+    const int64_t h1_base = static_cast<int64_t>(h1_floored);
     accscalar_t y_coeffs[4];
-    get_cubic_upsampling_coefficients<accscalar_t>(y_coeffs, h1r - h1_base);
+    get_cubic_upsampling_coefficients<accscalar_t>(y_coeffs, h1r - h1_floored);
 
     int y_taps[4];
     int y_count = 0;
     for (int i = 0; i < 4; i++) {
-      if (max(min(h1_base - 1 + i, g.height1 - 1), 0) == h1) {
+      if (max(min(static_cast<int>(h1_base - 1 + i), g.height1 - 1), 0) == h1) {
         y_taps[y_count++] = i;
       }
     }
@@ -306,12 +353,13 @@ __device__ __forceinline__ void cubic_gather_border_nhwc(
     for (int w2 = w2_min; w2 <= w2_max; w2++, orow += g.channels) {
       const accscalar_t w1r = area_pixel_compute_source_index<accscalar_t>(
           g.w_scale.scale, w2, g.align_corners, /*cubic=*/true);
-      const int w1_base = static_cast<int>(std::floor(w1r));
+      const accscalar_t w1_floored = std::floor(w1r);
+      const int64_t w1_base = static_cast<int64_t>(w1_floored);
       accscalar_t x_coeffs[4];
-      get_cubic_upsampling_coefficients<accscalar_t>(x_coeffs, w1r - w1_base);
+      get_cubic_upsampling_coefficients<accscalar_t>(x_coeffs, w1r - w1_floored);
 
       for (int j = 0; j < 4; j++) {
-        if (max(min(w1_base - 1 + j, g.width1 - 1), 0) != w1) {
+        if (max(min(static_cast<int>(w1_base - 1 + j), g.width1 - 1), 0) != w1) {
           continue;
         }
         for (int yi = 0; yi < y_count; yi++) {
@@ -343,7 +391,10 @@ __global__ void upsample_bicubic2d_backward_gather_nhwc_out_frame(
     scalar_t* __restrict__ idata,
     const scalar_t* __restrict__ odata) {
   const int channel_vectors = geometry.channels / vec_size;
-  const int width1_tiles = (geometry.width1 + tile_w - 1) / tile_w;
+  // 64-bit intermediate: width1 can be close to INT_MAX and the rounding-up
+  // addition must not overflow.
+  const int width1_tiles = static_cast<int>(
+      (static_cast<int64_t>(geometry.width1) + tile_w - 1) / tile_w);
   // The stride is computed in 64 bits: for a 32-bit index_t the product of the
   // block size and the grid size can exceed INT32_MAX and wrap.
   const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
@@ -393,7 +444,7 @@ __global__ void upsample_bicubic2d_backward_gather_nhwc_out_frame(
 
 template <typename scalar_t, typename accscalar_t>
 struct BicubicGatherArgs {
-  int nbatch;
+  int64_t nbatch;
   CubicGeometry<accscalar_t> geometry;
   int num_threads;
   cudaStream_t stream;
@@ -404,10 +455,11 @@ struct BicubicGatherArgs {
 template <typename scalar_t, typename accscalar_t, typename index_t, int vec_size>
 static void launch_upsample_bicubic2d_backward_gather(
     const BicubicGatherArgs<scalar_t, accscalar_t>& args) {
-  const int channel_vectors = args.geometry.channels / vec_size;
-  const size_t width1_tiles = ceil_div(args.geometry.width1, kGatherTileW);
-  const size_t numel = static_cast<size_t>(args.nbatch) * args.geometry.height1 *
-      width1_tiles * channel_vectors;
+  const int64_t channel_vectors = args.geometry.channels / vec_size;
+  const int64_t width1_tiles = (args.geometry.width1 + kGatherTileW - 1) / kGatherTileW;
+  const int64_t total =
+      args.nbatch * args.geometry.height1 * width1_tiles * channel_vectors;
+  const size_t numel = static_cast<size_t>(total);
   const size_t max_grid = static_cast<size_t>(
       at::cuda::getCurrentDeviceProperties()->maxGridSize[0]);
   const size_t num_blocks = std::min(
@@ -780,12 +832,8 @@ static void upsample_bicubic2d_backward_out_cuda_template_deterministic(
       grad_output_arg{grad_output_, "grad_output_", 2};
   checkAllSameGPU(__func__, {grad_output_arg, grad_input_arg});
 
-  const int output_height = output_size[0];
-  const int output_width = output_size[1];
-  const int nbatch = input_size[0];
-  const int channels = input_size[1];
-  const int input_height = input_size[2];
-  const int input_width = input_size[3];
+  const int64_t nbatch = input_size[0];
+  const int64_t channels = input_size[1];
 
   if (grad_input.numel() == 0) {
     return;
@@ -795,6 +843,17 @@ static void upsample_bicubic2d_backward_out_cuda_template_deterministic(
     grad_input.copy_(grad_output_);
     return;
   }
+
+  TORCH_CHECK(
+      output_size[0] <= std::numeric_limits<int>::max() &&
+          output_size[1] <= std::numeric_limits<int>::max() &&
+          input_size[2] <= std::numeric_limits<int>::max() &&
+          input_size[3] <= std::numeric_limits<int>::max(),
+      "upsample_bicubic2d_backward: size exceeds ", std::numeric_limits<int>::max());
+  const int output_height = static_cast<int>(output_size[0]);
+  const int output_width = static_cast<int>(output_size[1]);
+  const int input_height = static_cast<int>(input_size[2]);
+  const int input_width = static_cast<int>(input_size[3]);
 
   const int num_threads = std::min(
       at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock, 1024);
@@ -834,8 +893,7 @@ static void upsample_bicubic2d_backward_out_cuda_template_deterministic(
             grad_output.const_data_ptr<scalar_t>())) >= max_vec_size;
 
     BicubicGatherArgs<scalar_t, accscalar_t> args;
-    args.nbatch = nbatch;
-    args.geometry.height1 = input_height;
+    args.nbatch = nbatch;    args.geometry.height1 = input_height;
     args.geometry.width1 = input_width;
     args.geometry.height2 = output_height;
     args.geometry.width2 = output_width;
