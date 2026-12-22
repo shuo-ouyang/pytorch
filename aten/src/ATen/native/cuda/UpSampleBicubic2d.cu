@@ -36,9 +36,11 @@ struct CubicScale {
   accscalar_t inv_scale;
 };
 
-// Helper function to compute the output pixel range that can contribute to an
-// input pixel. A cubic output taps input positions floor(src) - 1 .. floor(src) + 2,
-// so input `p` can be reached when floor(src) is in [p - 2, p + 1].
+// The output range that can contribute to input pixel `input_pos`. A cubic
+// output taps input positions floor(src) - 1 .. floor(src) + 2, so input `p` can
+// be reached when floor(src) is in [p - 2, p + 1]. The inverse bounds are
+// rounded in accscalar_t and can miss outputs at large sizes, so after a
+// clamped estimate the ends are corrected with the exact forward source index.
 template <typename accscalar_t>
 __device__ __forceinline__ void compute_output_range_cubic(
     const int input_pos,
@@ -66,59 +68,55 @@ __device__ __forceinline__ void compute_output_range_cubic(
             scale.inv_scale -
         static_cast<accscalar_t>(0.5);
   }
-  // The inverse bounds are rounded in accscalar_t and their magnitude is not
-  // bounded by the sizes, so clamp them before narrowing to int.
-  const int min_output_bound = lo < static_cast<accscalar_t>(1)
-      ? 1
+  // The magnitude of the bounds is not bounded by the sizes; clamp them so the
+  // narrowing to int cannot overflow.
+  const int first = lo < static_cast<accscalar_t>(0)
+      ? 0
       : static_cast<int>(std::min(
             static_cast<int64_t>(std::ceil(lo)),
             static_cast<int64_t>(output_size)));
-  const int max_output_bound = hi < static_cast<accscalar_t>(0)
+  const int last = hi < static_cast<accscalar_t>(0)
       ? -1
       : static_cast<int>(std::min(
             static_cast<int64_t>(std::floor(hi)),
             static_cast<int64_t>(output_size - 1)));
-  // The bounds above are rounded in accscalar_t. Include extra outputs on each
-  // side and filter by exact interpolation participation below.
-  min_output = min_output_bound > 0 ? min_output_bound - 1 : 0;
-  max_output = max_output_bound < output_size - 1 ? max_output_bound + 1 : output_size - 1;
-}
 
-// The bounds above overshoot by at least one output per side; step them in so a
-// single tap per output is enumerated without extra iterations. Callers still
-// filter each visit, so an untrimmed bound only costs work, never correctness.
-template <typename accscalar_t>
-__device__ __forceinline__ void trim_output_range_cubic(
-    const int input_pos,
-    const accscalar_t scale,
-    const bool align_corners,
-    int& min_output,
-    int& max_output) {
-  const accscalar_t lo = static_cast<accscalar_t>(input_pos - 2);
-  const accscalar_t hi = static_cast<accscalar_t>(input_pos + 2);
-  if (min_output <= max_output &&
-      area_pixel_compute_source_index<accscalar_t>(
-          scale, min_output, align_corners, /*cubic=*/true) < lo) {
-    ++min_output;
+  // Correct the ends with the rounded forward source index. An output at w2
+  // taps input_pos iff its floored source is in [input_pos - 2, input_pos + 1].
+  int lo_bound = first;
+  while (lo_bound > 0 &&
+         static_cast<int64_t>(std::floor(area_pixel_compute_source_index<accscalar_t>(
+             scale.scale, lo_bound - 1, align_corners, /*cubic=*/true))) >=
+             static_cast<int64_t>(input_pos) - 2) {
+    --lo_bound;
   }
-  if (min_output <= max_output &&
-      area_pixel_compute_source_index<accscalar_t>(
-          scale, max_output, align_corners, /*cubic=*/true) >= hi) {
-    --max_output;
+  while (lo_bound < output_size &&
+         static_cast<int64_t>(std::floor(area_pixel_compute_source_index<accscalar_t>(
+             scale.scale, lo_bound, align_corners, /*cubic=*/true))) <
+             static_cast<int64_t>(input_pos) - 2) {
+    ++lo_bound;
   }
-}
+  int hi_bound = last;
+  while (hi_bound < output_size - 1 &&
+         static_cast<int64_t>(std::floor(area_pixel_compute_source_index<accscalar_t>(
+             scale.scale, hi_bound + 1, align_corners, /*cubic=*/true))) <=
+             static_cast<int64_t>(input_pos) + 1) {
+    ++hi_bound;
+  }
+  while (hi_bound >= 0 &&
+         static_cast<int64_t>(std::floor(area_pixel_compute_source_index<accscalar_t>(
+             scale.scale, hi_bound, align_corners, /*cubic=*/true))) >
+             static_cast<int64_t>(input_pos) + 1) {
+    --hi_bound;
+  }
 
-// The cubic taps of an output pixel whose source position is `src` read inputs
-// at distance |j - 1 - (src - floor(src))| for j in [0, 4), i.e. at the distance
-// between the input and the source position. Away from the borders exactly one
-// tap lands on a given input, so its weight follows from that distance alone.
-template <typename accscalar_t>
-__device__ __forceinline__ accscalar_t cubic_weight(const accscalar_t dist) {
-  const accscalar_t A = -0.75;
-  if (dist <= static_cast<accscalar_t>(1)) {
-    return cubic_convolution1<accscalar_t>(dist, A);
+  if (lo_bound <= hi_bound) {
+    min_output = lo_bound > 0 ? lo_bound - 1 : 0;
+    max_output = hi_bound < output_size - 1 ? hi_bound + 1 : output_size - 1;
+  } else {
+    min_output = 0;
+    max_output = -1;
   }
-  return cubic_convolution2<accscalar_t>(dist, A);
 }
 
 // The tap index (0..3) that input `input_pos` holds for an output whose source
@@ -164,7 +162,7 @@ struct CubicGeometry {
   int width1;
   int height2;
   int width2;
-  int channels;
+  int64_t channels;
   CubicScale<accscalar_t> h_scale;
   CubicScale<accscalar_t> w_scale;
   bool align_corners;
@@ -231,16 +229,15 @@ __device__ __forceinline__ void cubic_gather_group_inner_nhwc(
   w2_min = min(w2_min, last_w2_min);
   w2_max = max(w2_max, last_w2_max);
 
-  const accscalar_t h_lo = static_cast<accscalar_t>(h1 - 2);
-  const accscalar_t h_hi = static_cast<accscalar_t>(h1 + 2);
   for (int h2 = h2_min; h2 <= h2_max; h2++) {
     const accscalar_t h1r = area_pixel_compute_source_index<accscalar_t>(
         g.h_scale.scale, h2, g.align_corners, /*cubic=*/true);
-    if (h1r < h_lo || h1r >= h_hi) {
+    const int y_tap = cubic_input_tap<accscalar_t>(h1r, h1);
+    if (y_tap < 0) {
       continue;
     }
-    const accscalar_t y_coeff =
-        cubic_weight<accscalar_t>(fabs(h1r - static_cast<accscalar_t>(h1)));
+    const accscalar_t y_coeff = cubic_tap_coefficient<accscalar_t>(
+        h1r - std::floor(h1r), y_tap);
     const scalar_t* orow =
         odata + idx_cl<index_t>(n, h2, w2_min, c, g.height2, g.width2, g.channels);
     for (int w2 = w2_min; w2 <= w2_max; w2++, orow += g.channels) {
@@ -261,10 +258,9 @@ __device__ __forceinline__ void cubic_gather_group_inner_nhwc(
   }
 }
 
-// Interior input pixel: gathered by a single tap per axis, at the distance
-// between the source position and the pixel, which is the common case and much
-// cheaper than enumerating the four taps. Only usable when input coordinates
-// are exactly representable in accscalar_t; large sizes take the border path.
+// Interior input pixel: gathered by a single tap per axis, evaluated from the
+// integer tap membership and the fractional source coordinate, so it stays
+// correct when fp32 cannot distinguish neighbouring input coordinates.
 template <typename scalar_t, typename accscalar_t, typename index_t, int vec_size>
 __device__ __forceinline__ void cubic_gather_inner_nhwc(
     const index_t n,
@@ -279,33 +275,28 @@ __device__ __forceinline__ void cubic_gather_inner_nhwc(
       h1, g.h_scale, g.height2, g.align_corners, h2_min, h2_max);
   compute_output_range_cubic<accscalar_t>(
       w1, g.w_scale, g.width2, g.align_corners, w2_min, w2_max);
-  trim_output_range_cubic<accscalar_t>(
-      h1, g.h_scale.scale, g.align_corners, h2_min, h2_max);
-  trim_output_range_cubic<accscalar_t>(
-      w1, g.w_scale.scale, g.align_corners, w2_min, w2_max);
-  // An output reads this input iff its source position is within two pixels.
-  const accscalar_t h_lo = static_cast<accscalar_t>(h1 - 2);
-  const accscalar_t h_hi = static_cast<accscalar_t>(h1 + 2);
-  const accscalar_t w_lo = static_cast<accscalar_t>(w1 - 2);
-  const accscalar_t w_hi = static_cast<accscalar_t>(w1 + 2);
+  // An output reads this input iff its floored source position is within
+  // [input - 2, input + 1].
   for (int h2 = h2_min; h2 <= h2_max; h2++) {
     const accscalar_t h1r = area_pixel_compute_source_index<accscalar_t>(
         g.h_scale.scale, h2, g.align_corners, /*cubic=*/true);
-    if (h1r < h_lo || h1r >= h_hi) {
+    const int y_tap = cubic_input_tap<accscalar_t>(h1r, h1);
+    if (y_tap < 0) {
       continue;
     }
-    const accscalar_t y_coeff =
-        cubic_weight<accscalar_t>(fabs(h1r - static_cast<accscalar_t>(h1)));
+    const accscalar_t y_coeff = cubic_tap_coefficient<accscalar_t>(
+        h1r - std::floor(h1r), y_tap);
     const scalar_t* orow =
         odata + idx_cl<index_t>(n, h2, w2_min, c, g.height2, g.width2, g.channels);
     for (int w2 = w2_min; w2 <= w2_max; w2++, orow += g.channels) {
       const accscalar_t w1r = area_pixel_compute_source_index<accscalar_t>(
           g.w_scale.scale, w2, g.align_corners, /*cubic=*/true);
-      if (w1r < w_lo || w1r >= w_hi) {
+      const int x_tap = cubic_input_tap<accscalar_t>(w1r, w1);
+      if (x_tap < 0) {
         continue;
       }
-      const accscalar_t x_coeff =
-          cubic_weight<accscalar_t>(fabs(w1r - static_cast<accscalar_t>(w1)));
+      const accscalar_t x_coeff = cubic_tap_coefficient<accscalar_t>(
+          w1r - std::floor(w1r), x_tap);
       accumulate_channel_vector<scalar_t, accscalar_t, vec_size>(
           acc, orow, y_coeff * x_coeff);
     }
@@ -390,7 +381,7 @@ __global__ void upsample_bicubic2d_backward_gather_nhwc_out_frame(
     const CubicGeometry<accscalar_t> geometry,
     scalar_t* __restrict__ idata,
     const scalar_t* __restrict__ odata) {
-  const int channel_vectors = geometry.channels / vec_size;
+  const int64_t channel_vectors = geometry.channels / vec_size;
   // 64-bit intermediate: width1 can be close to INT_MAX and the rounding-up
   // addition must not overflow.
   const int width1_tiles = static_cast<int>(
@@ -413,7 +404,7 @@ __global__ void upsample_bicubic2d_backward_gather_nhwc_out_frame(
     const bool interior_h = h1 > 0 && h1 < geometry.height1 - 1;
     scalar_t* dst = idata +
         idx_cl<index_t>(n, h1, w1, c, geometry.height1, geometry.width1, geometry.channels);
-    if (interior_h && w1 > 0 && w1 + tile_w < geometry.width1) {
+    if (interior_h && w1 > 0 && w1 < geometry.width1 - tile_w) {
       accscalar_t acc[tile_w][vec_size] = {};
       cubic_gather_group_inner_nhwc<scalar_t, accscalar_t, index_t, vec_size, tile_w>(
           n, h1, w1, c, geometry, odata, acc);
@@ -456,7 +447,9 @@ template <typename scalar_t, typename accscalar_t, typename index_t, int vec_siz
 static void launch_upsample_bicubic2d_backward_gather(
     const BicubicGatherArgs<scalar_t, accscalar_t>& args) {
   const int64_t channel_vectors = args.geometry.channels / vec_size;
-  const int64_t width1_tiles = (args.geometry.width1 + kGatherTileW - 1) / kGatherTileW;
+  const int64_t width1_tiles =
+      (static_cast<int64_t>(args.geometry.width1) + kGatherTileW - 1) /
+      kGatherTileW;
   const int64_t total =
       args.nbatch * args.geometry.height1 * width1_tiles * channel_vectors;
   const size_t numel = static_cast<size_t>(total);
@@ -893,7 +886,8 @@ static void upsample_bicubic2d_backward_out_cuda_template_deterministic(
             grad_output.const_data_ptr<scalar_t>())) >= max_vec_size;
 
     BicubicGatherArgs<scalar_t, accscalar_t> args;
-    args.nbatch = nbatch;    args.geometry.height1 = input_height;
+    args.nbatch = nbatch;
+    args.geometry.height1 = input_height;
     args.geometry.width1 = input_width;
     args.geometry.height2 = output_height;
     args.geometry.width2 = output_width;

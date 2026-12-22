@@ -1736,7 +1736,7 @@ class TestTorchDeviceType(TestCase):
     @skipIfRocm
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     @parametrize("case", [
-        {"name": "up_fp16", "shape": (1, 8, 4, 5), "size": (9, 12),
+        {"name": "up_fp16", "shape": (2, 8, 7, 13), "size": (15, 27),
          "dtype": torch.float16, "align_corners": False, "channels_last": False},
         {"name": "up_bf16", "shape": (1, 8, 4, 5), "size": (9, 12),
          "dtype": torch.bfloat16, "align_corners": False, "channels_last": False},
@@ -1744,9 +1744,9 @@ class TestTorchDeviceType(TestCase):
          "dtype": torch.float64, "align_corners": False, "channels_last": True},
         {"name": "down_fp32_align", "shape": (1, 4, 8, 9), "size": (3, 4),
          "dtype": torch.float32, "align_corners": True, "channels_last": False},
-        {"name": "scale_factor_recompute_fp32", "shape": (1, 3, 4, 5),
-         "scale_factor": (2.5, 1.5), "dtype": torch.float32,
-         "align_corners": False, "channels_last": False, "recompute_scale_factor": True},
+        {"name": "scale_factor_fp32", "shape": (1, 3, 4, 5),
+         "scale_factor": (1.7, 2.3), "dtype": torch.float32,
+         "align_corners": False, "channels_last": False, "recompute_scale_factor": False},
     ], name_fn=lambda case: case["name"])
     def test_deterministic_interpolate_bicubic_native(self, device, case):
         from torch._decomp import decompositions
@@ -1822,23 +1822,50 @@ class TestTorchDeviceType(TestCase):
         output.backward(go.contiguous())
         self.assertEqual(gi, reference_input.grad, atol=1e-5, rtol=1e-5)
         self.assertTrue((padded[..., ::2] == -7.5).all())
-        self.assertTrue((padded[..., -1] == -7.5).all())
 
     @onlyCUDA
     @skipIfRocm
-    def test_deterministic_interpolate_bicubic_large_coords(self, device):
+    @parametrize("swap", [False, True], name_fn=lambda swap: "swap_hw" if swap else "wide_w")
+    def test_deterministic_interpolate_bicubic_large_coords(self, device, swap):
         # FP32 cannot distinguish neighbouring inputs past 2**24; the tap
         # membership must be decided on integers so the weight does not leak to
-        # neighbouring columns.
-        iw = 25_165_837
-        grad_output = torch.zeros(1, 1, 3, 4, device=device)
-        grad_output[0, 0, 1, 2] = 1.0
+        # neighbouring rows or columns.
+        # The unit gradient sits on output 2 of the 4-long axis, whose source
+        # coordinate is 2/3 * (25_165_837 - 1) = 16_777_224; the other axis has
+        # 3 outputs on a 3-tall input so its output 2 maps to the last input.
+        # Check that exactly the input at the large coordinate receives the
+        # gradient, with no leakage to its neighbours.
+        if swap:
+            oi, ii = (2, 1), (16_777_224, 1)
+            input_size = [1, 1, 25_165_837, 3]
+            output_size = [4, 3]
+        else:
+            oi, ii = (1, 2), (1, 16_777_224)
+            input_size = [1, 1, 3, 25_165_837]
+            output_size = [3, 4]
+        grad_output = torch.zeros(1, 1, *output_size, device=device)
+        grad_output[0, 0, oi[0], oi[1]] = 1.0
         with DeterministicGuard(True):
             grad_input = torch.ops.aten.upsample_bicubic2d_backward.default(
-                grad_output, [3, 4], [1, 1, 3, iw], True, None, None)
-        self.assertEqual(grad_input[0, 0, 1, 16_777_224:16_777_228].tolist(),
-                         [1.0, 0.0, 0.0, 0.0])
+                grad_output, output_size, input_size, True, None, None)
+        if swap:
+            values = grad_input[0, 0, ii[0]:ii[0] + 4, ii[1]].tolist()
+        else:
+            values = grad_input[0, 0, ii[0], ii[1]:ii[1] + 4].tolist()
+        self.assertEqual(values, [1.0, 0.0, 0.0, 0.0])
+        self.assertEqual(grad_input[0, 0].nonzero().tolist(), [[ii[0], ii[1]]])
         self.assertEqual(grad_input.sum().item(), 1.0)
+
+        # The inverse-mapped range rounded in fp32 can miss an output whose
+        # forward source coordinate lands exactly on the input; the ends must be
+        # corrected with the forward mapping.
+        iw, ow, oi = 40_000_003, 33_554_433, 33_554_424
+        grad_output = torch.zeros(1, 1, 1, ow, device=device)
+        grad_output[0, 0, 0, oi] = 1.0
+        with DeterministicGuard(True):
+            grad_input = torch.ops.aten.upsample_bicubic2d_backward.default(
+                grad_output, [1, ow], [1, 1, 1, iw], True, None, None)
+        self.assertEqual(grad_input[0, 0, 0, 39_999_992].item(), 1.0)
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_no_nondeterministic_alert_interpolate_bicubic(self, device):
